@@ -164,3 +164,97 @@
 
   fetchPatients();
 })();
+
+// Verification Logs
+(() => {
+  const showLogsRowsSelect = document.getElementById('show-logs-rows');
+  const logsPageInfo = document.getElementById('logs-page-info');
+  const prevLogsPageBtn = document.getElementById('prev-logs-page');
+  const nextLogsPageBtn = document.getElementById('next-logs-page');
+  const logsPageNumber = document.getElementById('logs-page-number');
+  const logsBodyEl = document.getElementById('tabel-logs-body');
+
+  let logsState = {
+    logs: [],
+    rowsPerPage: 20,
+    currentPage: 1,
+    total: 0
+  };
+
+  function logsPageData() {
+    const start = (logsState.currentPage - 1) * logsState.rowsPerPage;
+    return logsState.logs.slice(start, start + logsState.rowsPerPage);
+  }
+
+  function renderLogs() {
+    logsBodyEl.innerHTML = '';
+    const total = logsState.total;
+    const totalPages = Math.ceil(total / logsState.rowsPerPage) || 1;
+    logsState.currentPage = Math.min(logsState.currentPage, totalPages);
+    const data = logsPageData();
+    if (data.length === 0) {
+      logsBodyEl.innerHTML = '<tr><td colspan="7" class="py-6 px-4 text-center text-gray-400">Tidak ada log verifikasi.</td></tr>';
+    } else {
+      data.forEach(log => {
+        const tr = document.createElement('tr');
+        tr.className = 'border-b border-border hover:bg-[#202428] transition';
+        const statusClass = log.success ? 'text-green-400' : 'text-red-400';
+        const statusText = log.success ? 'Berhasil' : 'Gagal';
+        const confidence = log.confidence !== null ? `${log.confidence}%` : '-';
+        const timestamp = new Date(log.timestamp).toLocaleString('id-ID');
+        tr.innerHTML = `
+          <td class="py-3 px-4 font-mono text-gray-300 text-sm">${timestamp}</td>
+          <td class="py-3 px-4 text-gray-200 text-sm">${log.type.toUpperCase()}</td>
+          <td class="py-3 px-4 font-mono text-gray-300 text-sm">${log.nik || '-'}</td>
+          <td class="py-3 px-4 text-gray-200 text-sm">${log.name || '-'}</td>
+          <td class="py-3 px-4 text-sm ${statusClass}">${statusText}</td>
+          <td class="py-3 px-4 text-gray-300 text-sm">${confidence}</td>
+          <td class="py-3 px-4 text-gray-300 text-sm">${log.details || '-'}</td>
+        `;
+        logsBodyEl.appendChild(tr);
+      });
+    }
+    const startRange = total === 0 ? 0 : (logsState.currentPage - 1) * logsState.rowsPerPage + 1;
+    const endRange = Math.min(logsState.currentPage * logsState.rowsPerPage, total);
+    logsPageInfo.textContent = `Menampilkan ${startRange}-${endRange} dari ${total}`;
+    logsPageNumber.textContent = `Halaman ${logsState.currentPage} / ${totalPages}`;
+    prevLogsPageBtn.disabled = logsState.currentPage === 1;
+    nextLogsPageBtn.disabled = logsState.currentPage === totalPages;
+  }
+
+  async function fetchLogs() {
+    try {
+      const limit = logsState.rowsPerPage;
+      const offset = (logsState.currentPage - 1) * logsState.rowsPerPage;
+      const r = await fetch(`/api/verification_logs?limit=${limit}&offset=${offset}`);
+      const d = await r.json();
+      if (!d.ok) { alert(d.msg || 'Gagal memuat log'); return; }
+      logsState.logs = d.logs || [];
+      logsState.total = d.total || 0;
+      renderLogs();
+    } catch (e) { alert('Error jaringan: ' + e.message); }
+  }
+
+  showLogsRowsSelect.addEventListener('change', () => {
+    logsState.rowsPerPage = parseInt(showLogsRowsSelect.value, 10);
+    logsState.currentPage = 1;
+    fetchLogs();
+  });
+
+  prevLogsPageBtn.addEventListener('click', () => {
+    if (logsState.currentPage > 1) {
+      logsState.currentPage--;
+      fetchLogs();
+    }
+  });
+
+  nextLogsPageBtn.addEventListener('click', () => {
+    const totalPages = Math.ceil(logsState.total / logsState.rowsPerPage) || 1;
+    if (logsState.currentPage < totalPages) {
+      logsState.currentPage++;
+      fetchLogs();
+    }
+  });
+
+  fetchLogs();
+})();

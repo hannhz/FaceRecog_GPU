@@ -1,5 +1,51 @@
 // User front-end: Auto Scan + Auto Reset flow.
 (() => {
+  // --------------------------
+  // Permission state
+  // --------------------------
+  let _cameraPermissionAsked = false;
+  let _cameraPermissionGranted = false;
+
+  async function requestCameraPermission() {
+    // Jika sudah ditanyakan sebelumnya, kembalikan hasil yang sudah diketahui
+    if (_cameraPermissionAsked) return _cameraPermissionGranted;
+    _cameraPermissionAsked = true;
+
+    // Pertama coba cek API permissions (jika tersedia)
+    try {
+      if (navigator.permissions && navigator.permissions.query) {
+        // Note: 'camera' permission name support bervariasi; gunakan fallback ke getUserMedia
+        const p = await navigator.permissions.query({ name: 'camera' }).catch(() => null);
+        if (p && p.state === 'granted') {
+          _cameraPermissionGranted = true;
+          return true;
+        }
+      }
+    } catch (_) {
+      // ignore
+    }
+
+    // Memanggil getUserMedia sekali untuk memicu popup permission browser
+    try {
+      const s = await navigator.mediaDevices.getUserMedia({ video: true, audio: false });
+      // Stop immediately — hanya untuk meminta izin
+      s.getTracks().forEach((t) => t.stop());
+      _cameraPermissionGranted = true;
+      return true;
+    } catch (err) {
+      // Ditolak atau error
+      _cameraPermissionGranted = false;
+      // Tampilkan pesan menggunakan modal alert (fungsi showAlert didefinisikan belakangan)
+      // Namun showAlert mungkin belum didefinisikan jika dipanggil sebelum deklarasi; agar aman, gunakan alert default kalau belum ada
+      try {
+        showAlert && showAlert('Akses kamera ditolak! Mohon izinkan kamera di browser.');
+      } catch (_) {
+        alert('Akses kamera ditolak! Mohon izinkan kamera di browser.');
+      }
+      return false;
+    }
+  }
+
   // --- DOM Elements ---
   const pageHome = document.getElementById('page-home');
   const pageRegistrasi = document.getElementById('page-registrasi');
@@ -108,6 +154,10 @@
     // 1 = Kamera Kedua (Webcam Eksternal)
     const CAMERA_INDEX_KTP = 1;
 
+    // Minta izin kamera dulu (agar popup muncul)
+    const ok = await requestCameraPermission();
+    if (!ok) return;
+
     try {
       // Kita gunakan initWebcam agar bisa pilih device index
       streamKtp = await initWebcam(videoKtp, CAMERA_INDEX_KTP);
@@ -212,6 +262,7 @@
     if (id === 'page-registrasi') {
       pageRegistrasi.classList.remove('hidden');
       navRegistrasi.classList.add('active');
+      // Minta izin & buka kamera registrasi
       ensureCamera('reg');
     }
     if (id === 'page-poli') {
@@ -357,6 +408,23 @@
   function captureSingleFrame(videoEl, quality = 0.5) {
     return new Promise((resolve) => {
       const canvas = document.createElement('canvas');
+      // safety: jika videoEl belum memiliki ukuran, tunggu sebentar
+      if (!videoEl.videoWidth) {
+        // tunggu sampai ready
+        const tryAgain = () => {
+          if (videoEl.videoWidth) {
+            const scale = 200 / videoEl.videoWidth;
+            canvas.width = 200;
+            canvas.height = videoEl.videoHeight * scale;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(videoEl, 0, 0, canvas.width, canvas.height);
+            canvas.toBlob(resolve, 'image/jpeg', quality);
+          } else {
+            requestAnimationFrame(tryAgain);
+          }
+        };
+        return tryAgain();
+      }
       const scale = 200 / videoEl.videoWidth;
       canvas.width = 200;
       canvas.height = videoEl.videoHeight * scale;
@@ -416,6 +484,10 @@
 
   // --- WEBCAM ---
   async function initWebcam(videoEl, cameraIndex = 0) {
+    // Pastikan permission diminta dulu
+    const allowed = await requestCameraPermission();
+    if (!allowed) return null;
+
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const videoDevices = devices.filter((device) => device.kind === 'videoinput');
@@ -429,6 +501,14 @@
         audio: false,
       });
       videoEl.srcObject = stream;
+      // set attributes supaya mobile/ios inline dan autoplay lebih andal
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      try {
+        await videoEl.play().catch(() => {});
+      } catch (_) {
+        // ignore
+      }
       return stream;
     } catch (e) {
       showAlert('Gagal akses webcam: ' + e.message);
@@ -799,6 +879,23 @@
   navPoli.addEventListener('click', () => showPage('page-poli'));
   btnHomeRegistrasi.addEventListener('click', () => showPage('page-registrasi'));
   btnHomeKePoli.addEventListener('click', () => showPage('page-poli'));
+
+  // KTP buttons
+  if (btnScanKtp) {
+    btnScanKtp.addEventListener('click', async () => {
+      await openKtpCamera();
+    });
+  }
+  if (btnKtpClose) {
+    btnKtpClose.addEventListener('click', () => {
+      closeKtpCamera();
+    });
+  }
+  if (btnKtpSnap) {
+    btnKtpSnap.addEventListener('click', () => {
+      processKtpImage();
+    });
+  }
 
   btnAlertOk.addEventListener('click', hideLoading);
   btnAlertOk.addEventListener('click', () => modalAlert.classList.add('hidden'));

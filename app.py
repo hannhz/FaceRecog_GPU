@@ -208,6 +208,18 @@ def db_init():
                 next_number INTEGER NOT NULL
             )
         """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS verification_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,  -- 'face' or 'ktp'
+                nik TEXT,  -- NIK if recognized, or scanned NIK
+                name TEXT,  -- Name if recognized
+                success BOOLEAN NOT NULL,
+                confidence REAL,  -- For face recognition
+                timestamp TEXT NOT NULL,
+                details TEXT  -- Additional info
+            )
+        """)
         c = conn.execute("SELECT COUNT(*) AS c FROM queues").fetchone()
         if c["c"] == 0:
             for poli in ["Poli Umum", "Poli Gigi", "IGD"]:
@@ -440,6 +452,21 @@ def api_patient_detail(nik: int):
     if not r: return jsonify(ok=False, msg="Pasien tidak ditemukan."), 404
     return jsonify(ok=True, patient={k: r[k] for k in r.keys()} | {"age": calculate_age(r["dob"])})
 
+@app.get("/api/verification_logs")
+@login_required
+def api_verification_logs():
+    limit = request.args.get('limit', 50, type=int)
+    offset = request.args.get('offset', 0, type=int)
+    with db_connect() as conn:
+        rows = conn.execute("""
+            SELECT id, type, nik, name, success, confidence, timestamp, details
+            FROM verification_logs
+            ORDER BY timestamp DESC
+            LIMIT ? OFFSET ?
+        """, (limit, offset)).fetchall()
+        total = conn.execute("SELECT COUNT(*) as count FROM verification_logs").fetchone()['count']
+    return jsonify(ok=True, logs=[dict(row) for row in rows], total=total)
+
 # ====== API: SCAN KTP (PIPELINE NEGATIVE -> GRAYSCALE) ======
 @app.post("/api/ocr/ktp")
 def api_ocr_ktp():
@@ -557,16 +584,30 @@ def api_ocr_ktp():
 
         # --- SIMPAN HASIL KE 4 FOLDER ---
         filename_base = data['nik'] if data['nik'] else "unknown_" + datetime.now().strftime("%H%M%S")
-        
+
         cv2.imwrite(os.path.join(DIR_RGB, f"{filename_base}.jpg"), img_rgb)
         cv2.imwrite(os.path.join(DIR_NEG, f"{filename_base}.jpg"), img_negative)
         cv2.imwrite(os.path.join(DIR_GRAY, f"{filename_base}.jpg"), gray_final)
         cv2.imwrite(os.path.join(DIR_BOX, f"{filename_base}.jpg"), img_box) # Box visual
 
+        # Log KTP OCR result
+        success = bool(data['nik'] and data['nama'])
+        with db_connect() as conn:
+            conn.execute("""
+                INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ("ktp", data['nik'], data['nama'], success, None, datetime.now().isoformat(), f"OCR - {'Success' if success else 'Partial'}"))
+
         return jsonify(ok=True, data=data)
 
     except Exception as e:
         logger.error(f"OCR Error: {e}")
+        # Log failed KTP OCR
+        with db_connect() as conn:
+            conn.execute("""
+                INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ("ktp", None, None, False, None, datetime.now().isoformat(), f"OCR Failed - {str(e)}"))
         return jsonify(ok=False, msg="Gagal proses OCR.")
 
 # ====== API: CHECK KTP (Fast) ======
@@ -660,7 +701,13 @@ def api_recognize():
                 with db_connect() as conn:
                     r = conn.execute("SELECT * FROM patients WHERE nik=?", (res['nik'],)).fetchone()
                 if r:
-                    return jsonify(ok=True, found=True, nik=r['nik'], name=r['name'], 
+                    # Log successful face recognition
+                    with db_connect() as conn:
+                        conn.execute("""
+                            INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                            VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """, ("face", str(r['nik']), r['name'], True, res.get('confidence'), datetime.now().isoformat(), "InsightFace"))
+                    return jsonify(ok=True, found=True, nik=r['nik'], name=r['name'],
                                    dob=r['dob'], address=r['address'], age=calculate_age(r['dob']),
                                    confidence=res.get('confidence'), engine="insightface")
         except Exception as e: logger.error(f"Recog Error: {e}")
@@ -680,22 +727,49 @@ def api_recognize():
             votes[id_pred].append(conf)
         except: pass
     
-    if not votes: return jsonify(ok=True, found=False, msg="Wajah tidak terdeteksi.")
-    
+    if not votes:
+        # Log failed - no face detected
+        with db_connect() as conn:
+            conn.execute("""
+                INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ("face", None, None, False, None, datetime.now().isoformat(), "LBPH - No face detected"))
+        return jsonify(ok=True, found=False, msg="Wajah tidak terdeteksi.")
+
     major = Counter([id for id, _ in [item for sublist in votes.items() for item in zip([sublist[0]]*len(sublist[1]), sublist[1])]]).most_common(1)[0][0]
     confs = votes.get(major, [])
     med_conf = float(np.median(confs))
-    
+
     if len(confs) < MIN_VALID_FRAMES or med_conf >= LBPH_CONF_THRESHOLD:
+        # Log failed - not recognized
+        with db_connect() as conn:
+            conn.execute("""
+                INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ("face", str(major), None, False, int(max(0, min(100, 100 - med_conf))), datetime.now().isoformat(), "LBPH - Not recognized"))
         return jsonify(ok=True, found=False, msg="Tidak dikenali.")
         
     with db_connect() as conn:
         r = conn.execute("SELECT * FROM patients WHERE nik=?", (major,)).fetchone()
-    
-    if not r: return jsonify(ok=True, found=False, msg="User tidak ada di DB.")
-    
-    return jsonify(ok=True, found=True, nik=r['nik'], name=r['name'], dob=r['dob'], 
-                   address=r['address'], age=calculate_age(r['dob']), 
+
+    if not r:
+        # Log failed face recognition - user not in DB
+        with db_connect() as conn:
+            conn.execute("""
+                INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+            """, ("face", str(major), None, False, int(max(0, min(100, 100 - med_conf))), datetime.now().isoformat(), "LBPH - User not in DB"))
+        return jsonify(ok=True, found=False, msg="User tidak ada di DB.")
+
+    # Log successful LBPH recognition
+    with db_connect() as conn:
+        conn.execute("""
+            INSERT INTO verification_logs (type, nik, name, success, confidence, timestamp, details)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+        """, ("face", str(r['nik']), r['name'], True, int(max(0, min(100, 100 - med_conf))), datetime.now().isoformat(), "LBPH"))
+
+    return jsonify(ok=True, found=True, nik=r['nik'], name=r['name'], dob=r['dob'],
+                   address=r['address'], age=calculate_age(r['dob']),
                    confidence=int(max(0, min(100, 100 - med_conf))), engine="lbph")
 
 # ====== ADMIN ACTIONS ======
